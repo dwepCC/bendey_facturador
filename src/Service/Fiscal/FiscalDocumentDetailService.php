@@ -168,11 +168,30 @@ class FiscalDocumentDetailService
             'ticket' => $doc->getTicket(),
             'sunat_code' => $doc->getSunatCode(),
             'sunat_message' => $doc->getSunatMessage(),
+            'verified_at' => $doc->getVerifiedAt()?->format(DATE_ATOM),
+            'verified_by' => $doc->getVerifiedBy(),
+            'verification_source' => $doc->getVerificationSource(),
+            'revert_to_status' => $this->revertTargetStatus($doc),
             'retry_count' => $doc->getRetryCount(),
             'email_status' => $doc->getEmailStatus(),
             'created_at' => $doc->getCreatedAt()->format(DATE_ATOM),
             'updated_at' => $doc->getUpdatedAt()->format(DATE_ATOM),
         ];
+    }
+
+    /** Estado al que se revertiría una verificación manual (el estado anterior guardado), o null si no hay. */
+    private function revertTargetStatus(FiscalDocument $doc): ?string
+    {
+        if ($doc->getVerifiedAt() === null) {
+            return null;
+        }
+        $data = json_decode((string) $doc->getVerificationJson(), true);
+        if (!is_array($data) || !isset($data['previous']) || !is_array($data['previous'])) {
+            return null;
+        }
+        $status = $data['previous']['status'] ?? null;
+
+        return is_string($status) && $status !== '' ? $status : null;
     }
 
     /**

@@ -7,6 +7,7 @@ namespace App\Tests\Service\Fiscal;
 use App\Entity\Empresa;
 use App\Entity\FiscalDocument;
 use App\Repository\EmpresaRepository;
+use App\Service\Fiscal\CdrNormalizer;
 use App\Service\Fiscal\FiscalQueueService;
 use App\Service\Fiscal\FiscalStorageService;
 use App\Service\Fiscal\FiscalWebhookService;
@@ -403,6 +404,115 @@ class FiscalSunatVerifierTest extends TestCase
             ->apply($this->doc(FiscalDocument::STATUS_ERROR), VerificationResult::NOT_FOUND, 'op');
     }
 
+    public function testCdrDeOtraFechaNoSePuedeSincronizar(): void
+    {
+        $sunat = $this->createMock(SunatConsultClientInterface::class);
+        $sunat->method('getStatusCdr')->willReturn($this->cdrResultWithDate('2024-03-04'));
+        $doc = $this->doc(FiscalDocument::STATUS_REJECTED, ['fechaEmision' => '2026-12-21T21:37:59-05:00']);
+
+        $v = $this->verifier($this->empresa(self::RUC . 'MODDATOS', 'x'), $sunat)->verify($doc);
+
+        $this->assertSame(VerificationResult::ACCEPTED, $v->outcome);
+        $this->assertSame('2024-03-04', $v->cdrIssueDate);
+        $this->assertFalse($v->dateMatches);
+        $this->assertFalse($v->isApplicable());
+        $this->assertFalse($v->toArray()['can_apply']);
+        $this->assertFalse($v->toArray()['date_matches']);
+        $this->assertStringContainsString('reuso de correlativo', (string) $v->reason);
+    }
+
+    public function testCdrDeLaMismaFechaSiSeSincroniza(): void
+    {
+        $sunat = $this->createMock(SunatConsultClientInterface::class);
+        $sunat->method('getStatusCdr')->willReturn($this->cdrResultWithDate('2026-12-21'));
+        $doc = $this->doc(FiscalDocument::STATUS_REJECTED, ['fechaEmision' => '2026-12-21T21:37:59-05:00']);
+
+        $v = $this->verifier($this->empresa(self::RUC . 'MODDATOS', 'x'), $sunat)->verify($doc);
+
+        $this->assertSame(VerificationResult::ACCEPTED, $v->outcome);
+        $this->assertSame('2026-12-21', $v->cdrIssueDate);
+        $this->assertTrue($v->dateMatches);
+        $this->assertTrue($v->isApplicable());
+    }
+
+    public function testNoSeAplicaUnCdrDeOtraFecha(): void
+    {
+        $doc = $this->doc(FiscalDocument::STATUS_REJECTED, ['fechaEmision' => '2026-12-21T21:37:59-05:00']);
+        $doc->setRejectedAt(new \DateTimeImmutable('-1 day'));
+        $sunat = $this->createMock(SunatConsultClientInterface::class);
+        $sunat->method('getStatusCdr')->willReturn($this->cdrResultWithDate('2024-03-04'));
+        $storage = $this->createMock(FiscalStorageService::class);
+        $storage->expects($this->never())->method('storeCdr');
+        $webhook = $this->createMock(FiscalWebhookService::class);
+        $webhook->expects($this->never())->method('notifyStatus');
+
+        $this->expectException(VerificationApplyException::class);
+        try {
+            $this->verifier($this->empresa(self::RUC . 'MODDATOS', 'x'), $sunat, null, $storage, $webhook)
+                ->apply($doc, VerificationResult::ACCEPTED, 'op');
+        } finally {
+            $this->assertSame(FiscalDocument::STATUS_REJECTED, $doc->getStatus());
+            $this->assertNull($doc->getCdrUrl());
+        }
+    }
+
+    public function testRevertRestauraElEstadoAnteriorYAvisaAlTenant(): void
+    {
+        $doc = $this->doc(FiscalDocument::STATUS_ACCEPTED);
+        $doc->setSunatCode('0');
+        $doc->setSunatMessage('aceptada [verificado en SUNAT, CDR recuperado]');
+        $doc->setCdrUrl('http://x/cdr-ajeno.zip');
+        $doc->setAcceptedAt(new \DateTimeImmutable());
+        $doc->setVerifiedAt(new \DateTimeImmutable());
+        $doc->setVerifiedBy('op');
+        $doc->setVerificationSource(VerificationResult::SOURCE_SUNAT_CDR);
+        $doc->setVerificationJson((string) json_encode(['previous' => [
+            'status' => FiscalDocument::STATUS_REJECTED,
+            'sunat_code' => '501',
+            'sunat_message' => '1033 - El comprobante fue registrado previamente con otros datos',
+        ]]));
+
+        $webhook = $this->createMock(FiscalWebhookService::class);
+        $webhook->expects($this->once())->method('notifyStatus')->with($doc);
+
+        $this->verifier($this->empresa(self::RUC . 'MODDATOS', 'x'), $this->createMock(SunatConsultClientInterface::class), null, null, $webhook)
+            ->revert($doc, 'op2');
+
+        $this->assertSame(FiscalDocument::STATUS_REJECTED, $doc->getStatus());
+        $this->assertSame('501', $doc->getSunatCode());
+        $this->assertStringContainsString('1033', (string) $doc->getSunatMessage());
+        $this->assertNull($doc->getCdrUrl());
+        $this->assertNull($doc->getAcceptedAt());
+        $this->assertNotNull($doc->getRejectedAt());
+        $this->assertNull($doc->getVerifiedAt());
+        $this->assertNull($doc->getVerifiedBy());
+        $this->assertNull($doc->getVerificationSource());
+        $reverted = json_decode((string) $doc->getVerificationJson(), true);
+        $this->assertSame('op2', $reverted['reverted_by']);
+        $this->assertSame('accepted', $reverted['reverted_from']['status']);
+        $this->assertSame('http://x/cdr-ajeno.zip', $reverted['reverted_from']['cdr_url']);
+    }
+
+    public function testRevertSinEstadoAnteriorFalla(): void
+    {
+        $doc = $this->doc(FiscalDocument::STATUS_ACCEPTED);
+        $doc->setVerifiedAt(new \DateTimeImmutable());
+        $doc->setVerificationJson((string) json_encode(['sin_previous' => true]));
+
+        $this->expectException(VerificationApplyException::class);
+        $this->verifier($this->empresa(self::RUC . 'MODDATOS', 'x'), $this->createMock(SunatConsultClientInterface::class))
+            ->revert($doc, 'op');
+    }
+
+    public function testRevertSinVerificacionManualFalla(): void
+    {
+        $doc = $this->doc(FiscalDocument::STATUS_REJECTED); // nunca verificado a mano
+
+        $this->expectException(VerificationApplyException::class);
+        $this->verifier($this->empresa(self::RUC . 'MODDATOS', 'x'), $this->createMock(SunatConsultClientInterface::class))
+            ->revert($doc, 'op');
+    }
+
     private function verifier(
         Empresa $empresa,
         SunatConsultClientInterface $sunat,
@@ -442,6 +552,25 @@ class FiscalSunatVerifierTest extends TestCase
     private function errorResult(string $code, string $message): StatusCdrResult
     {
         return (new StatusCdrResult())->setSuccess(false)->setError((new Error())->setCode($code)->setMessage($message));
+    }
+
+    /** CDR real (zip SUNAT con ApplicationResponse) que incluye cbc:IssueDate, para probar la comparación de fecha. */
+    private function cdrResultWithDate(string $issueDate, string $responseCode = '0', string $description = 'La Factura numero F001-2, ha sido aceptada'): StatusCdrResult
+    {
+        $xml = '<?xml version="1.0" encoding="UTF-8"?>'
+            . '<ar:ApplicationResponse xmlns:ar="urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2"'
+            . ' xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"'
+            . ' xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">'
+            . '<cbc:ID>1</cbc:ID><cbc:IssueDate>' . $issueDate . '</cbc:IssueDate>'
+            . '<cac:DocumentResponse><cac:Response><cbc:ReferenceID>F001-2</cbc:ReferenceID>'
+            . '<cbc:ResponseCode>' . $responseCode . '</cbc:ResponseCode>'
+            . '<cbc:Description>' . $description . '</cbc:Description></cac:Response></cac:DocumentResponse>'
+            . '</ar:ApplicationResponse>';
+        $zip = (string) CdrNormalizer::toSunatZip($xml, 'x');
+        $cdr = (new CdrResponse())->setCode($responseCode)->setDescription($description)->setNotes([]);
+
+        return (new StatusCdrResult())->setSuccess(true)->setCode('0004')->setMessage('La constancia existe')
+            ->setCdrZip($zip)->setCdrResponse($cdr);
     }
 
     private function empresa(string $solUser, string $solPass, string $sendMode = 'sunat_direct'): Empresa

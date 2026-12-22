@@ -39,6 +39,14 @@ final class VerificationResult
     /** @var array<int, string> */
     public array $cdrNotes = [];
     public ?string $cdrZip = null;
+    /** Fecha de emisión (cbc:IssueDate) del CDR que SUNAT tiene registrado, formato Y-m-d. */
+    public ?string $cdrIssueDate = null;
+    /**
+     * ¿La fecha del CDR coincide con la emisión en Bendey?
+     * true: es el mismo comprobante · false: es otro documento con el mismo número (reuso de correlativo)
+     * · null: no se pudo comparar (sin CDR o sin fecha).
+     */
+    public ?bool $dateMatches = null;
     /** Explicación para el operador cuando no se pudo concluir. */
     public ?string $reason = null;
     public \DateTimeImmutable $consultedAt;
@@ -63,6 +71,12 @@ final class VerificationResult
     /** Solo estos resultados se pueden aplicar al documento. */
     public function isApplicable(): bool
     {
+        // Un CDR aceptado/observado de OTRA fecha es de otro comprobante que reusó el mismo número
+        // (colisión de correlativo): aplicarlo pegaría datos ajenos, así que no se permite sincronizar.
+        if ($this->dateMatches === false && in_array($this->outcome, [self::ACCEPTED, self::OBSERVED], true)) {
+            return false;
+        }
+
         return in_array($this->outcome, [self::ACCEPTED, self::OBSERVED, self::REJECTED], true);
     }
 
@@ -105,6 +119,8 @@ final class VerificationResult
             'cdr_message' => $this->cdrMessage,
             'cdr_notes' => $this->cdrNotes,
             'has_cdr' => $this->cdrZip !== null && $this->cdrZip !== '',
+            'cdr_issue_date' => $this->cdrIssueDate,
+            'date_matches' => $this->dateMatches,
             'reason' => $this->reason,
             'can_apply' => $this->isApplicable(),
             'proposed_status' => $this->proposedStatus(),

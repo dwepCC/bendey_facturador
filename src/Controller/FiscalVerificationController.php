@@ -124,6 +124,36 @@ class FiscalVerificationController
     }
 
     /**
+     * Deshace una verificación manual: restaura el estado anterior guardado y re-avisa al tenant.
+     * Para corregir sincronizaciones hechas con un CDR de otra fecha (reuso de correlativo).
+     */
+    #[Route('/dashboard/api/documents/{uuid}/verify/revert', name: 'fiscal_panel_verify_revert', methods: ['POST'])]
+    public function revert(string $uuid, Request $request): JsonResponse
+    {
+        if (($denied = $this->guard($request)) !== null) {
+            return $denied;
+        }
+        $doc = $this->repo->findOneBy(['documentUuid' => $uuid]);
+        if ($doc === null) {
+            return new JsonResponse(['error' => 'Documento no encontrado'], 404);
+        }
+
+        $operator = (string) ($this->security->getUser()?->getUserIdentifier() ?? 'admin');
+        try {
+            $this->verifier->revert($doc, $operator);
+        } catch (VerificationApplyException $e) {
+            return new JsonResponse(['error' => $e->getMessage()], 409);
+        }
+
+        return new JsonResponse([
+            'reverted' => true,
+            'status' => $doc->getStatus(),
+            'sunat_code' => $doc->getSunatCode(),
+            'sunat_message' => $doc->getSunatMessage(),
+        ]);
+    }
+
+    /**
      * Sesión de admin (ya la exige access_control, se revisa igual) y una cabecera propia del panel:
      * un formulario de otro sitio no puede enviarla, así que un POST cruzado no dispara la acción.
      */

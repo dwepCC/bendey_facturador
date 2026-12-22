@@ -124,6 +124,7 @@
           <button class="btn btn-teal act-btn" id="btnEmail" data-act="/email" title="Reenviar al cliente el correo con el comprobante">Reenviar correo</button>
           <button class="btn btn-sky act-btn" id="btnPoll" data-act="/poll" title="Consultar el estado / ticket del comprobante en SUNAT">Consultar estado</button>
           <button class="btn btn-emerald" id="btnVerify" type="button" title="Preguntar a SUNAT si tiene este comprobante. No cambia nada hasta que usted aplique el resultado.">Verificar en SUNAT</button>
+          <button class="btn btn-rose" id="btnRevert" type="button" style="display:none" title="Deshacer una verificación aplicada por error (p. ej. un CDR de otra fecha): restaura el estado anterior y avisa al ERP.">Revertir verificación</button>
           <a href="#" id="btnMoreActions" class="hint-muted" style="align-self:center">Mostrar todas las acciones</a>
           <span id="actBusy" class="hint-muted" style="display:none">⏳ Procesando…</span>
         </div>
@@ -171,6 +172,7 @@
     let actionRunning=false;
     let showAllActions=false;
     let currentStatus='';
+    let revertToStatus='';
 
     const qs=id=>document.getElementById(id);
     const statusLabel={
@@ -334,12 +336,14 @@
       qs('verifyBox').style.display='block';
       const ok=v.outcome==='accepted'||v.outcome==='observed';
       const bad=v.outcome==='rejected'||v.outcome==='voided';
-      qs('verifyBadge').className='badge '+(ok?'badge-ok':bad?'badge-err':'badge-warn');
-      qs('verifyBadge').textContent=v.has_cdr?'SUNAT · CDR recuperado':'SUNAT';
+      const dateMismatch=v.date_matches===false;
+      qs('verifyBadge').className='badge '+(dateMismatch?'badge-warn':ok?'badge-ok':bad?'badge-err':'badge-warn');
+      qs('verifyBadge').textContent=dateMismatch?'SUNAT · CDR de otra fecha':(v.has_cdr?'SUNAT · CDR recuperado':'SUNAT');
       qs('verifyLabel').textContent=v.label||'';
       const lines=[];
       if(v.status_code||v.status_message) lines.push('Consulta: '+[v.status_code,v.status_message].filter(Boolean).join(' · '));
       if(v.cdr_code!=null||v.cdr_message) lines.push('CDR: '+[v.cdr_code,v.cdr_message].filter(x=>x!=null&&x!=='').join(' · '));
+      if(v.cdr_issue_date) lines.push('Fecha del CDR en SUNAT: '+v.cdr_issue_date+(dateMismatch?' ⚠️ distinta a la emisión del comprobante':''));
       if(v.cdr_notes&&v.cdr_notes.length) lines.push('Observaciones: '+v.cdr_notes.join(' | '));
       if(v.reason) lines.push(v.reason);
       lines.push('Fuente: '+(v.source||'—')+' · '+formatDate(v.consulted_at));
@@ -350,7 +354,8 @@
       // Descargar el CDR tal cual lo tiene SUNAT, sin aplicar (p. ej. respaldo de un correlativo reusado).
       qs('btnVerifyCdr').style.display=v.has_cdr?'inline-flex':'none';
       let hint='';
-      if(applicable) hint='Al aplicar, el comprobante pasa a «'+statusText(v.proposed_status)+'», se guarda la evidencia de esta consulta'+(v.has_cdr?' y el CDR':'')+', y el ERP/Resto del tenant se actualiza por el webhook.';
+      if(dateMismatch) hint='⚠️ El CDR que SUNAT tiene es del '+(v.cdr_issue_date||'otra fecha')+', distinto a la emisión de este comprobante: el número ya fue usado por otro documento (reuso de correlativo). No se puede sincronizar el estado. Puedes descargar el CDR como respaldo y re-emitir la venta con un número libre.';
+      else if(applicable) hint='Al aplicar, el comprobante pasa a «'+statusText(v.proposed_status)+'», se guarda la evidencia de esta consulta'+(v.has_cdr?' y el CDR':'')+', y el ERP/Resto del tenant se actualiza por el webhook.';
       else if(v.outcome==='not_found') hint='SUNAT no lo tiene: no hay nada que aplicar. Puede reenviarse con el mismo número (dentro del plazo de SUNAT).';
       else if(v.can_apply && !v.applicable_from_current) hint='El comprobante está «'+statusText(currentStatus)+'»: no hace falta aplicar.';
       else hint='No hay un resultado para aplicar.';
@@ -402,6 +407,19 @@
       }catch(e){ alert(e.message||'No se pudo descargar el CDR de SUNAT'); }
       finally{ actionRunning=false; qs('btnVerifyCdr').disabled=false; qs('actBusy').style.display='none'; }
     }
+    // Deshace una verificación aplicada por error (restaura el estado anterior y avisa al ERP).
+    async function revertVerification(){
+      if(!selectedUuid||actionRunning||!revertToStatus)return;
+      if(!confirm('¿Revertir este comprobante a «'+statusText(revertToStatus)+'»?\n\nSe deshace la verificación aplicada (se quita el CDR guardado) y el ERP/Resto del tenant vuelve al estado anterior por el webhook.'))return;
+      actionRunning=true; qs('btnRevert').disabled=true; qs('actBusy').style.display='inline';
+      try{
+        const r=await panelPost('/documents/'+selectedUuid+'/verify/revert');
+        if(!r.ok) throw new Error(r.data.error||('Error '+r.status));
+        await detail(selectedUuid); await loadStats(); await loadList();
+        alert('Revertido: el comprobante quedó «'+statusText(r.data.status)+'».');
+      }catch(e){ alert(e.message||'No se pudo revertir'); }
+      finally{ actionRunning=false; qs('btnRevert').disabled=false; qs('actBusy').style.display='none'; }
+    }
 
     function renderResponse(doc, pseResponse, attempts){
       const st=String(doc.status||'').toLowerCase();
@@ -451,6 +469,10 @@
       currentStatus=doc.status||'';
       renderResponse(doc, d.pse_response, attempts);
       applyActions(currentStatus);
+      // «Revertir verificación»: visible si hubo una verificación manual con estado anterior guardado.
+      revertToStatus=doc.revert_to_status||'';
+      qs('btnRevert').style.display=revertToStatus?'inline-flex':'none';
+      if(revertToStatus) qs('btnRevert').textContent='Revertir a «'+statusText(revertToStatus)+'»';
       renderAttempts(attempts);
 
       qs('timeline').innerHTML=(d.timeline||[]).map(ev=>`<div><strong>${escapeHtml(ev.type)}</strong> ${escapeHtml(ev.at)}</div>`).join('');
@@ -530,6 +552,7 @@
     qs('btnVerify').onclick=verifySunat;
     qs('btnVerifyApply').onclick=applyVerification;
     qs('btnVerifyCdr').onclick=downloadSunatCdr;
+    qs('btnRevert').onclick=revertVerification;
     qs('btnVerifyClose').onclick=()=>{qs('verifyBox').style.display='none'; lastVerification=null;};
 
     setDefaultDateRange();

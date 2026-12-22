@@ -473,6 +473,9 @@ pre {
 .btn-emerald { background: var(--emerald); color: #fff; border-color: var(--emerald); }
 .btn-emerald:hover { filter: brightness(0.95); }
 
+.btn-rose { background: var(--rose); color: #fff; border-color: var(--rose); }
+.btn-rose:hover { filter: brightness(0.95); }
+
 .pdf-preview-wrap {
   margin: 0.75rem 0 1rem;
   border: 1px solid var(--border);

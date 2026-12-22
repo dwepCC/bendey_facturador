@@ -41,6 +41,14 @@ class FiscalSunatVerifier
         FiscalDocument::STATUS_RETRYING,
     ];
 
+    /**
+     * Margen de días entre la emisión en Bendey y la fecha del CDR de SUNAT para considerarlos el
+     * MISMO comprobante. SUNAT recibe el mismo día o pocos días después (plazo de envío), nunca mucho
+     * antes; una diferencia fuera de este rango = el número lo usó otro documento (reuso de correlativo).
+     */
+    private const CDR_DATE_MIN_DIFF_DAYS = -1;
+    private const CDR_DATE_MAX_DIFF_DAYS = 8;
+
     public function __construct(
         private readonly EmpresaRepository $empresaRepo,
         private readonly SunatConsultClientInterface $sunat,
@@ -95,6 +103,8 @@ class FiscalSunatVerifier
                 $result = VerificationResult::unavailable('La consulta falló: ' . $e->getMessage());
             }
             if ($result->outcome !== VerificationResult::UNAVAILABLE) {
+                $this->annotateCdrDateMatch($result, $doc);
+
                 return $result;
             }
             $tried[] = ($result->source ?? 'consulta') . ': ' . ($result->reason ?? 'sin respuesta');
@@ -216,6 +226,14 @@ class FiscalSunatVerifier
                 $result->label()
             ), $result);
         }
+        if ($result->dateMatches === false
+            && in_array($result->outcome, [VerificationResult::ACCEPTED, VerificationResult::OBSERVED], true)) {
+            throw new VerificationApplyException(
+                $result->reason
+                    ?: 'El CDR que SUNAT tiene corresponde a otro comprobante (fecha de emisión distinta): no se sincroniza el estado. Descargue el CDR como respaldo y re-emita la venta con un número libre.',
+                $result
+            );
+        }
         if (!$result->isApplicable()) {
             throw new VerificationApplyException('Este resultado no cambia el estado del comprobante: ' . $result->label(), $result);
         }
@@ -281,6 +299,79 @@ class FiscalSunatVerifier
         }
 
         return $result;
+    }
+
+    /**
+     * Deshace una verificación manual: restaura el estado anterior guardado por apply() en
+     * verification_json.previous, descarta el CDR aplicado (era de otro comprobante) y re-avisa al
+     * tenant por el webhook. Pensado para los casos en que se sincronizó un CDR de otra fecha
+     * (reuso de correlativo) antes de tener el guard.
+     *
+     * @throws VerificationApplyException
+     */
+    public function revert(FiscalDocument $doc, string $operator): void
+    {
+        if ($doc->getVerifiedAt() === null) {
+            throw new VerificationApplyException('Este comprobante no tiene una verificación manual que revertir.');
+        }
+        $data = json_decode((string) $doc->getVerificationJson(), true);
+        $previous = is_array($data) ? ($data['previous'] ?? null) : null;
+        if (!is_array($previous) || !isset($previous['status']) || !is_string($previous['status']) || $previous['status'] === '') {
+            throw new VerificationApplyException('No se guardó el estado anterior de esta verificación: no se puede revertir automáticamente.');
+        }
+
+        $applied = [
+            'status' => $doc->getStatus(),
+            'sunat_code' => $doc->getSunatCode(),
+            'sunat_message' => $doc->getSunatMessage(),
+            'cdr_url' => $doc->getCdrUrl(),
+            'verification_source' => $doc->getVerificationSource(),
+        ];
+
+        $now = new \DateTimeImmutable();
+        $status = (string) $previous['status'];
+        $doc->setStatus($status);
+        $doc->setSunatCode(isset($previous['sunat_code']) ? (string) $previous['sunat_code'] : null);
+        $doc->setSunatMessage(isset($previous['sunat_message']) ? (string) $previous['sunat_message'] : null);
+        $doc->setCdrUrl(null); // el CDR que se había guardado era de otro comprobante
+        $doc->setNextRetryAt(null);
+        if ($status === FiscalDocument::STATUS_REJECTED) {
+            $doc->setRejectedAt($doc->getRejectedAt() ?? $now);
+            $doc->setAcceptedAt(null);
+        } else {
+            $doc->setAcceptedAt(null);
+            $doc->setRejectedAt(null);
+        }
+        $doc->setVerifiedAt(null);
+        $doc->setVerifiedBy(null);
+        $doc->setVerificationSource(null);
+        $doc->setVerificationJson(json_encode(
+            ['reverted_at' => $now->format(DATE_ATOM), 'reverted_by' => $operator, 'reverted_from' => $applied],
+            JSON_UNESCAPED_UNICODE
+        ) ?: null);
+        $this->em->flush();
+
+        $this->logger->info('fiscal_verify_reverted', [
+            'uuid' => $doc->getDocumentUuid(),
+            'from' => $applied['status'],
+            'to' => $status,
+            'operator' => $operator,
+        ]);
+        try {
+            $this->audit?->fromDocument($doc, 'fiscal_manual_verification_reverted', FiscalAuditLog::STATUS_SUCCESS, [
+                'error_code' => $doc->getSunatCode(),
+                'error_message' => $doc->getSunatMessage(),
+                'metadata_json' => json_encode(['operator' => $operator, 'reverted_from' => $applied], JSON_UNESCAPED_UNICODE) ?: null,
+            ]);
+        } catch (\Throwable) {
+        }
+
+        // La base del tenant vuelve al estado anterior por el webhook de siempre.
+        try {
+            $this->webhook->notifyStatus($doc);
+        } catch (\Throwable) {
+            $this->queue->push(FiscalQueueService::QUEUE_WEBHOOK_SYNC, ['document_uuid' => $doc->getDocumentUuid(), 'attempt' => 1]);
+        }
     }
 
     /**
@@ -447,6 +538,79 @@ class FiscalSunatVerifier
         @unlink($tmp);
 
         return $xml;
+    }
+
+    /**
+     * Anota en el resultado la fecha del CDR que SUNAT tiene y si coincide con la emisión en Bendey.
+     * Si no coincide (p. ej. CDR de 2024 vs emisión de 2026), es otro comprobante que reusó el mismo
+     * número: el operador podrá descargar el CDR como respaldo, pero isApplicable() lo bloquea.
+     */
+    private function annotateCdrDateMatch(VerificationResult $r, FiscalDocument $doc): void
+    {
+        if ($r->cdrZip === null || $r->cdrZip === '') {
+            return;
+        }
+        $cdrDate = self::cdrIssueDateFromZip($r->cdrZip);
+        $r->cdrIssueDate = $cdrDate;
+        $emit = self::docEmisionDate($doc);
+        if ($cdrDate === null || $emit === null) {
+            $r->dateMatches = null; // no se pudo comparar: la decisión queda en el operador
+
+            return;
+        }
+        $diff = (int) floor((strtotime($cdrDate) - strtotime($emit)) / 86400);
+        $r->dateMatches = $diff >= self::CDR_DATE_MIN_DIFF_DAYS && $diff <= self::CDR_DATE_MAX_DIFF_DAYS;
+        if ($r->dateMatches === false
+            && in_array($r->outcome, [VerificationResult::ACCEPTED, VerificationResult::OBSERVED], true)) {
+            $r->reason = trim(($r->reason !== null && $r->reason !== '' ? $r->reason . ' ' : '') . sprintf(
+                'El CDR que SUNAT tiene registrado es del %s, distinto a la fecha de emisión en Bendey (%s): '
+                . 'el número de este comprobante ya fue usado por otro documento (reuso de correlativo). '
+                . 'No se puede sincronizar el estado; descargue el CDR solo como respaldo y re-emita la venta con un número libre.',
+                self::ddmmaaaa($cdrDate),
+                self::ddmmaaaa($emit)
+            ));
+        }
+    }
+
+    private static function cdrIssueDateFromZip(string $cdrZip): ?string
+    {
+        $xml = self::xmlFromZip($cdrZip);
+        if (($xml === null || $xml === '') && CdrNormalizer::isXml($cdrZip)) {
+            $xml = $cdrZip;
+        }
+        if ($xml === null || $xml === '') {
+            return null;
+        }
+        // cbc:IssueDate del ApplicationResponse = fecha en que SUNAT emitió/recibió la constancia.
+        if (preg_match('/<cbc:IssueDate>\s*(\d{4}-\d{2}-\d{2})/', $xml, $m) === 1) {
+            return $m[1];
+        }
+
+        return null;
+    }
+
+    private static function docEmisionDate(FiscalDocument $doc): ?string
+    {
+        $data = json_decode($doc->getSnapshotJson(), true);
+        if (!is_array($data)) {
+            return null;
+        }
+        if (isset($data['document']) && is_array($data['document'])) {
+            $data = $data['document'];
+        }
+        $iso = trim((string) ($data['fechaEmision'] ?? $data['fecha_emision'] ?? ''));
+        if (preg_match('/^(\d{4}-\d{2}-\d{2})/', $iso, $m) === 1) {
+            return $m[1];
+        }
+
+        return null;
+    }
+
+    private static function ddmmaaaa(string $ymd): string
+    {
+        return preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $ymd, $m) === 1
+            ? $m[3] . '/' . $m[2] . '/' . $m[1]
+            : $ymd;
     }
 
     private static function isCredentialOrServiceError(StatusCdrResult $r): bool
