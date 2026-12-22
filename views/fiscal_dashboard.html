@@ -134,6 +134,7 @@
           <p class="hint-muted" id="verifyHint"></p>
           <div class="actions">
             <button class="btn btn-indigo" id="btnVerifyApply" type="button" style="display:none">Aplicar al comprobante</button>
+            <button class="btn btn-emerald" id="btnVerifyCdr" type="button" style="display:none" title="Descargar el CDR que SUNAT tiene registrado, SIN cambiar el estado del comprobante ni avisar al ERP.">Descargar CDR de SUNAT</button>
             <button class="btn btn-slate" id="btnVerifyClose" type="button">Cerrar</button>
           </div>
         </div>
@@ -346,6 +347,8 @@
       const applicable=v.can_apply && v.applicable_from_current;
       qs('btnVerifyApply').style.display=applicable?'inline-flex':'none';
       qs('btnVerifyApply').textContent=applicable?('Aplicar: marcar como «'+statusText(v.proposed_status)+'»'):'Aplicar';
+      // Descargar el CDR tal cual lo tiene SUNAT, sin aplicar (p. ej. respaldo de un correlativo reusado).
+      qs('btnVerifyCdr').style.display=v.has_cdr?'inline-flex':'none';
       let hint='';
       if(applicable) hint='Al aplicar, el comprobante pasa a «'+statusText(v.proposed_status)+'», se guarda la evidencia de esta consulta'+(v.has_cdr?' y el CDR':'')+', y el ERP/Resto del tenant se actualiza por el webhook.';
       else if(v.outcome==='not_found') hint='SUNAT no lo tiene: no hay nada que aplicar. Puede reenviarse con el mismo número (dentro del plazo de SUNAT).';
@@ -379,6 +382,25 @@
         alert('Aplicado: el comprobante quedó «'+statusText(r.data.status)+'».');
       }catch(e){ alert(e.message||'No se pudo aplicar'); }
       finally{ actionRunning=false; qs('btnVerifyApply').disabled=false; qs('actBusy').style.display='none'; }
+    }
+    // Descarga el CDR que SUNAT tiene registrado, sin aplicar ni cambiar el estado del comprobante.
+    async function downloadSunatCdr(){
+      if(!selectedUuid||actionRunning)return;
+      actionRunning=true; qs('btnVerifyCdr').disabled=true; qs('actBusy').style.display='inline';
+      try{
+        const r=await fetch(PANEL_API+'/documents/'+selectedUuid+'/verify/cdr',{method:'POST',credentials:'same-origin',
+          headers:{'X-Fiscal-Panel':'1'}});
+        if(r.status===401){location.href='/login'; return;}
+        if(!r.ok){ let m='Error '+r.status; try{const j=await r.json(); m=j.error||m;}catch(e){} throw new Error(m); }
+        const blob=await r.blob();
+        const cd=r.headers.get('Content-Disposition')||'';
+        const mm=cd.match(/filename="?([^"]+)"?/);
+        const name=mm?mm[1]:('CDR-'+selectedUuid+'.zip');
+        const a=document.createElement('a'), u=URL.createObjectURL(blob);
+        a.href=u; a.download=name; document.body.appendChild(a); a.click();
+        a.remove(); URL.revokeObjectURL(u);
+      }catch(e){ alert(e.message||'No se pudo descargar el CDR de SUNAT'); }
+      finally{ actionRunning=false; qs('btnVerifyCdr').disabled=false; qs('actBusy').style.display='none'; }
     }
 
     function renderResponse(doc, pseResponse, attempts){
@@ -507,6 +529,7 @@
     document.querySelectorAll('.act-btn').forEach(b=>b.onclick=()=>action(b.dataset.act));
     qs('btnVerify').onclick=verifySunat;
     qs('btnVerifyApply').onclick=applyVerification;
+    qs('btnVerifyCdr').onclick=downloadSunatCdr;
     qs('btnVerifyClose').onclick=()=>{qs('verifyBox').style.display='none'; lastVerification=null;};
 
     setDefaultDateRange();

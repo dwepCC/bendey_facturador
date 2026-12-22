@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Repository\FiscalDocumentRepository;
+use App\Service\Fiscal\CdrNormalizer;
 use App\Service\Fiscal\Verification\FiscalSunatVerifier;
 use App\Service\Fiscal\Verification\VerificationApplyException;
 use Symfony\Bundle\SecurityBundle\Security;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpFoundation\ResponseHeaderBag;
 use Symfony\Component\Routing\Attribute\Route;
 
 /**
@@ -46,6 +49,45 @@ class FiscalVerificationController
             'current_status' => $doc->getStatus(),
             'applicable_from_current' => in_array($doc->getStatus(), FiscalSunatVerifier::APPLICABLE_FROM, true),
         ]);
+    }
+
+    /**
+     * Descarga el CDR que SUNAT tiene registrado para este comprobante SIN tocar su estado.
+     *
+     * Hace la MISMA consulta read-only que «Verificar» (billConsultService getStatusCdr / ValidaPSE
+     * consultar) y transmite el .zip tal cual lo devolvió SUNAT; no escribe nada, no cambia el estado
+     * ni dispara webhook. Útil cuando el operador quiere el CDR de evidencia sin reconciliar —por
+     * ejemplo, un correlativo reusado cuyo CDR es de OTRO comprobante (no se debe aplicar, pero sí se
+     * puede guardar como respaldo).
+     */
+    #[Route('/dashboard/api/documents/{uuid}/verify/cdr', name: 'fiscal_panel_verify_cdr', methods: ['POST'])]
+    public function verifyCdr(string $uuid, Request $request): Response
+    {
+        if (($denied = $this->guard($request)) !== null) {
+            return $denied;
+        }
+        $doc = $this->repo->findOneBy(['documentUuid' => $uuid]);
+        if ($doc === null) {
+            return new JsonResponse(['error' => 'Documento no encontrado'], 404);
+        }
+
+        $result = $this->verifier->verify($doc);
+        if ($result->cdrZip === null || $result->cdrZip === '') {
+            return new JsonResponse([
+                'error' => 'SUNAT no entregó un CDR para este comprobante.',
+                'verification' => $result->toArray(),
+            ], 409);
+        }
+
+        $filename = 'R-' . CdrNormalizer::filenameBaseFromDocument($doc) . '.zip';
+        $response = new Response($result->cdrZip);
+        $response->headers->set('Content-Type', 'application/zip');
+        $response->headers->set(
+            'Content-Disposition',
+            ResponseHeaderBag::DISPOSITION_ATTACHMENT . '; filename="' . $filename . '"'
+        );
+
+        return $response;
     }
 
     /** Aplica el resultado tras la confirmación del operador. Vuelve a consultar antes de escribir. */
